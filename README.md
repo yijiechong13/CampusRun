@@ -61,11 +61,11 @@ See [startup.md](startup.md) for logs, upgrades, admin bootstrap, and the option
 
 ## Architecture
 
-CampusRun contains **five FastAPI services**, **five PostgreSQL databases**, **two background workers**, and a **React frontend**. Each service owns its database; services exchange data through HTTP APIs rather than reading one another's tables.
+CampusRun contains **five FastAPI services**, **five PostgreSQL databases**, a **RabbitMQ** broker, **five background workers**, and a **React frontend**. Each service owns its database; services exchange data through HTTP APIs rather than reading one another's tables.
 
 ![CampusRun system architecture: the React frontend calls five FastAPI services, each with its own PostgreSQL database; Order Service calls Supplier and User Services synchronously; two workers poll outbox tables and apply credit changes in Credit Service asynchronously; FAQ Service calls the Anthropic Claude API](docs/architecture.png)
 
-Solid arrows are synchronous HTTP requests, where the caller waits for the reply. Dashed arrows are asynchronous: a job is saved in an outbox table and delivered by a worker. The diagram summarises application flows; [compose.yaml](compose.yaml) defines the container networks and mounts.
+Solid arrows are synchronous HTTP requests, where the caller waits for the reply. Dashed arrows are asynchronous: a job is saved in an outbox table and delivered by a worker. Registration events and the order credit saga now travel through RabbitMQ (`campusrun.events` topic exchange); the diagram does not show this yet, see [integration.md](integration.md#the-order-saga). The diagram summarises application flows; [compose.yaml](compose.yaml) defines the container networks and mounts.
 
 | Component          | Local port | Responsibility                                              |
 | ------------------ | ---------- | ----------------------------------------------------------- |
@@ -131,15 +131,15 @@ Shared: each member containerised their own service and implemented its sync/asy
 
 ```text
 .
-├── user-service/       # API, registration-credit worker, tests
+├── user-service/       # API, registration event publisher, tests
 ├── supplier-service/   # Catalogue, campus places, images, tests
-├── order-service/      # API, order worker, migrations, tests
-├── credit-service/     # Balances, reservations, ledger
+├── order-service/      # API, saga publisher, scheduler, reply consumer, migrations, tests
+├── credit-service/     # Balances, reservations, ledger, event consumer
 ├── faq-service/        # FAQ API, knowledge base, retrieval evaluation
 ├── frontend/           # React UI and frontend tests
 ├── data/               # Supplier seed data and original images
 ├── docs/               # System architecture diagram
-├── compose.yaml        # 5 APIs, 2 workers, 5 databases, frontend
+├── compose.yaml        # 5 APIs, RabbitMQ, 5 workers, 5 databases, frontend
 ├── compose.dev.yaml    # Optional database ports for development
 ├── .env.example        # Configuration reference; generate real credentials
 ├── integration.md      # Service contracts and workflows

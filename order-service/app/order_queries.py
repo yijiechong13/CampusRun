@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import func, insert, or_, select, text, update
 from sqlalchemy.engine import Connection
 
-from .schema import ORDER_STATUSES, credit_jobs, order_log, orders
+from .schema import ORDER_STATUSES, order_saga_steps, order_log, orders
 
 # The longest the Create Request form offers. Requests wait at most this long
 # for a courier, so an unaccepted request never holds a credit for long.
@@ -173,7 +173,7 @@ def create_order(
             )
         )
         connection.execute(
-            insert(credit_jobs).values(
+            insert(order_saga_steps).values(
                 order_id=order_id, operation="RESERVE", attempts=0,
                 next_attempt_at=now, created_at=now,
             )
@@ -483,7 +483,7 @@ def _change_requester_order(
             )
         )
         connection.execute(
-            insert(credit_jobs).values(
+            insert(order_saga_steps).values(
                 order_id=order_id, operation=credit_operation, attempts=0,
                 next_attempt_at=now, created_at=now,
             )
@@ -604,7 +604,7 @@ def expire_open_orders(
             ],
         )
         connection.execute(
-            insert(credit_jobs),
+            insert(order_saga_steps),
             [
                 {
                     "order_id": order_id, "operation": "RELEASE", "attempts": 0,
@@ -634,12 +634,12 @@ def get_pending_credit_jobs(
         raise ValueError("batch_size must be a positive integer")
     rows = connection.execute(
         select(
-            credit_jobs, orders.c.requester_user_id, orders.c.courier_user_id,
+            order_saga_steps, orders.c.requester_user_id, orders.c.courier_user_id,
             orders.c.credit_amount, orders.c.status.label("order_status"),
         )
-        .join(orders, orders.c.id == credit_jobs.c.order_id)
-        .where(credit_jobs.c.completed_at.is_(None), credit_jobs.c.failed_at.is_(None), credit_jobs.c.next_attempt_at <= now)
-        .order_by(credit_jobs.c.next_attempt_at, credit_jobs.c.created_at, credit_jobs.c.id)
+        .join(orders, orders.c.id == order_saga_steps.c.order_id)
+        .where(order_saga_steps.c.completed_at.is_(None), order_saga_steps.c.failed_at.is_(None), order_saga_steps.c.next_attempt_at <= now)
+        .order_by(order_saga_steps.c.next_attempt_at, order_saga_steps.c.created_at, order_saga_steps.c.id)
         .limit(batch_size)
         .with_for_update(of=orders, skip_locked=True)
     ).mappings().all()
@@ -669,7 +669,7 @@ def _finish_credit_job(
     }
     with connection.begin_nested():
         job = connection.execute(
-            select(credit_jobs).where(credit_jobs.c.id == job_id)
+            select(order_saga_steps).where(order_saga_steps.c.id == job_id)
         ).mappings().one_or_none()
         if job is None:
             raise LookupError("Credit job does not exist.")
@@ -678,7 +678,7 @@ def _finish_credit_job(
         ).mappings().one()
         # Always lock order before job, matching the worker and API operations.
         job = connection.execute(
-            select(credit_jobs).where(credit_jobs.c.id == job_id).with_for_update()
+            select(order_saga_steps).where(order_saga_steps.c.id == job_id).with_for_update()
         ).mappings().one()
         if error_code is not None and job["operation"] != "RESERVE":
             raise OrderStateError("Only RESERVE jobs can be definitively rejected.")
@@ -695,15 +695,15 @@ def _finish_credit_job(
         if next_status == "OPEN" and order["expires_at"] <= finished_at:
             # A delayed reservation must never publish an already-expired order.
             next_status = "EXPIRING"
-            connection.execute(insert(credit_jobs).values(
+            connection.execute(insert(order_saga_steps).values(
                 order_id=order["id"], operation="RELEASE", attempts=0,
                 next_attempt_at=finished_at, created_at=finished_at,
             ))
 
         connection.execute(
-            update(credit_jobs).where(credit_jobs.c.id == job_id).values(
+            update(order_saga_steps).where(order_saga_steps.c.id == job_id).values(
                 completed_at=finished_at, last_error_code=error_code,
-                attempts=credit_jobs.c.attempts + 1,
+                attempts=order_saga_steps.c.attempts + 1,
             )
         )
         updated = connection.execute(
@@ -753,7 +753,7 @@ def reschedule_credit_job(
 
     with connection.begin_nested():
         job = connection.execute(
-            select(credit_jobs).where(credit_jobs.c.id == job_id).with_for_update()
+            select(order_saga_steps).where(order_saga_steps.c.id == job_id).with_for_update()
         ).mappings().one_or_none()
         if job is None:
             raise LookupError("Credit job does not exist.")
@@ -762,11 +762,64 @@ def reschedule_credit_job(
         if next_attempt_at < job["created_at"]:
             raise ValueError("next_attempt_at cannot precede job creation")
         connection.execute(
-            update(credit_jobs).where(credit_jobs.c.id == job_id).values(
-                attempts=credit_jobs.c.attempts + 1,
+            update(order_saga_steps).where(order_saga_steps.c.id == job_id).values(
+                attempts=order_saga_steps.c.attempts + 1,
                 next_attempt_at=next_attempt_at, last_error_code=last_error_code,
             )
         )
+
+
+def mark_credit_job_published(
+    connection: Connection,
+    job_id: str,
+    *,
+    next_attempt_at: datetime,
+) -> None:
+    """Count one publication and wait for Credit's reply until next_attempt_at.
+
+    The caller holds the order lock. The job stays unfinished until a reply
+    completes it; if none arrives in time, the worker publishes it again.
+    """
+    if not isinstance(next_attempt_at, datetime) or next_attempt_at.utcoffset() is None:
+        raise ValueError("next_attempt_at must be a timezone-aware datetime")
+    connection.execute(
+        update(order_saga_steps).where(order_saga_steps.c.id == job_id, order_saga_steps.c.completed_at.is_(None))
+        .values(attempts=order_saga_steps.c.attempts + 1, next_attempt_at=next_attempt_at)
+    )
+
+
+def record_credit_failure(
+    connection: Connection,
+    job_id: str,
+    *,
+    error_code: str,
+    now: datetime,
+) -> bool:
+    """Apply a credit.failed reply: keep the job pending and retry it with backoff.
+
+    The publication already counted as an attempt, so attempts are unchanged.
+    Returns False if the job is already finished or waiting for an admin.
+    """
+    error_code = _required_text(error_code, "error_code")[:100]
+    with connection.begin_nested():
+        order_id = connection.execute(
+            select(order_saga_steps.c.order_id).where(order_saga_steps.c.id == job_id)
+        ).scalar_one_or_none()
+        if order_id is None:
+            raise LookupError("Credit job does not exist.")
+        # Lock order before job, matching the worker and API operations.
+        connection.execute(select(orders.c.id).where(orders.c.id == order_id).with_for_update())
+        job = connection.execute(
+            select(order_saga_steps).where(order_saga_steps.c.id == job_id).with_for_update()
+        ).mappings().one()
+        if job["completed_at"] is not None or job["failed_at"] is not None:
+            return False
+        delay = timedelta(seconds=min(300, 2 ** min(job["attempts"], 8)))
+        connection.execute(
+            update(order_saga_steps).where(order_saga_steps.c.id == job_id).values(
+                last_error_code=error_code, next_attempt_at=now + delay)
+        )
+        return True
 
 
 def reject_order_reservation(
@@ -820,7 +873,7 @@ def auto_confirm_receipts(connection: Connection, *, now: datetime, window, batc
         for order in due:
             connection.execute(update(orders).where(orders.c.id == order["id"])
                                .values(status="COMPLETING", updated_at=now))
-            connection.execute(insert(credit_jobs).values(order_id=order["id"], operation="TRANSFER",
+            connection.execute(insert(order_saga_steps).values(order_id=order["id"], operation="TRANSFER",
                                                          next_attempt_at=now, created_at=now))
             connection.execute(insert(order_log).values(order_id=order["id"], actor_user_id=None,
                 action="AUTO_CONFIRM_RECEIPT", previous_status="DELIVERED", new_status="COMPLETING", created_at=now))
@@ -828,8 +881,8 @@ def auto_confirm_receipts(connection: Connection, *, now: datetime, window, batc
 
 def fail_credit_job(connection: Connection, job: dict, *, now: datetime, error_code: str) -> None:
     # The worker already holds the order lock. Keep its pending state for safe reconciliation.
-    connection.execute(update(credit_jobs).where(credit_jobs.c.id == job["id"]).values(
-        failed_at=now, last_error_code=error_code, attempts=credit_jobs.c.attempts + 1))
+    connection.execute(update(order_saga_steps).where(order_saga_steps.c.id == job["id"]).values(
+        failed_at=now, last_error_code=error_code, attempts=order_saga_steps.c.attempts + 1))
     connection.execute(update(orders).where(orders.c.id == job["order_id"])
                        .values(credit_error=error_code, updated_at=now))
     connection.execute(insert(order_log).values(order_id=job["order_id"], actor_user_id=None,
@@ -843,8 +896,8 @@ def retry_failed_credit(connection: Connection, order_id: str, *, actor_user_id:
     if order is None:
         raise OrderNotFoundError("Order does not exist.")
     now = connection.execute(select(func.clock_timestamp())).scalar_one()
-    retried = connection.execute(update(credit_jobs).where(credit_jobs.c.order_id == order_id,
-        credit_jobs.c.failed_at.is_not(None), credit_jobs.c.completed_at.is_(None)).values(
+    retried = connection.execute(update(order_saga_steps).where(order_saga_steps.c.order_id == order_id,
+        order_saga_steps.c.failed_at.is_not(None), order_saga_steps.c.completed_at.is_(None)).values(
             failed_at=None, attempts=0, next_attempt_at=now, last_error_code=None))
     if not retried.rowcount:
         raise OrderStateError("This order has no failed credit job.")

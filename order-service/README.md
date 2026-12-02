@@ -1,8 +1,8 @@
 # Order Service
 
 Owns errands, courier assignments, acceptance deadlines, order history and the
-credit jobs sent to Credit Service. How orders move credits is in the
-[integration guide](../integration.md); setup is in the
+credit jobs of the order saga. How orders move credits over RabbitMQ is in the
+[integration guide](../integration.md#the-order-saga); setup is in the
 [startup guide](../startup.md).
 
 ## API
@@ -87,32 +87,54 @@ Errors use `{"detail": "..."}`.
 | --- | --- | --- |
 | `orders` | `id`, `requester_user_id`, `courier_user_id`, `supplier_id`, `supplier_name`, `pickup_location`, `item_description`, `delivery_location`, `delivery_instructions`, `credit_amount`, `status`, `expires_at`, `created_at`, `updated_at`, `credit_error`, `idempotency_key` | (`requester_user_id`, `idempotency_key`) is unique. `credit_amount > 0`; the courier cannot be the requester; a courier is set exactly in the assigned states. Partial unique index `uq_orders_active_courier` on `courier_user_id` where status is `ACCEPTED` or `PICKED_UP`. |
 | `order_log` | `id`, `order_id`, `actor_user_id`, `action`, `outcome`, `previous_status`, `new_status`, `details`, `created_at` | Every change, written in the same transaction. `actor_user_id` is null for worker actions. |
-| `credit_jobs` | `id`, `order_id`, `operation`, `attempts`, `next_attempt_at`, `completed_at`, `failed_at`, `last_error_code`, `created_at` | Outbox of `RESERVE`, `RELEASE` and `TRANSFER` operations; one per order and operation. |
+| `order_saga_steps` | `id`, `order_id`, `operation`, `attempts`, `next_attempt_at`, `completed_at`, `failed_at`, `last_error_code`, `created_at` | Saga log and outbox of `RESERVE`, `RELEASE` and `TRANSFER` operations; one per order and operation. `attempts` counts publications. |
 
-## Background worker
+## Background processes
 
-`python -m app.worker` (the `order-worker` container) runs every second. It:
+`python -m app.saga_publisher` (the `order-saga-publisher` container) checks
+`order_saga_steps`. Compose runs two replicas, so one crash does not stall
+orders; `SKIP LOCKED` gives each replica its own steps. It:
 
-- sends due credit jobs to Credit Service, one at a time while holding the
-  order's lock, after first reading the existing reservation; each operation
-  uses the key `order:<order_id>:<operation>`;
-- retries failures with exponential backoff (capped at 256 seconds); after
-  `CREDIT_JOB_MAX_ATTEMPTS` failures it sets `failed_at` and `credit_error` and
-  waits for an admin retry. Not enough credits rejects the order immediately;
-- expires `OPEN` orders whose deadline has passed;
-- auto-confirms `DELIVERED` orders after `AUTO_CONFIRM_RECEIPT_HOURS`.
+- wakes as soon as a step is committed (a database trigger sends `NOTIFY`),
+  and otherwise checks every `SAGA_POLL_FALLBACK_SECONDS`;
+- publishes up to `SAGA_PUBLISH_BATCH_SIZE` due steps per transaction to
+  RabbitMQ as `order.created`, `order.cancelled`, `order.expired` or
+  `order.receipt_confirmed`, holding the orders' locks, with the step ID as
+  event ID (a crash mid-batch republishes the batch; consumers are idempotent);
+- republishes a step with no reply after `CREDIT_REPLY_TIMEOUT_SECONDS`; after
+  `CREDIT_JOB_MAX_ATTEMPTS` publications it sets `failed_at` and `credit_error`
+  and waits for an admin retry.
+
+`python -m app.scheduler` (the `order-scheduler` container) runs every second.
+It expires `OPEN` orders whose deadline has passed and auto-confirms
+`DELIVERED` orders after `AUTO_CONFIRM_RECEIPT_HOURS`; the saga steps this
+creates are published by `order-saga-publisher`. It does not use RabbitMQ, so
+it keeps running while the broker is down.
+
+`python -m app.consumer` (the `order-consumer` container) consumes
+`order.credit.queue` (bound to `credit.reserved`, `credit.reservation_failed`,
+`credit.released`, `credit.transferred`, `credit.failed`) and finishes the
+matching job: `OPEN`, `REJECTED`, `CANCELLED`, `EXPIRED` or `COMPLETED`, or a
+backoff retry for `credit.failed`. Duplicate replies are ignored; a reply whose
+reservation does not match the order flags it with `RESERVATION_MISMATCH`.
+Malformed replies go to `order.credit.dlq`.
 
 ## Configuration
 
 | Variable | Used by | Default |
 | --- | --- | --- |
-| `DATABASE_URL` | API, worker | required |
+| `DATABASE_URL` | API, publisher, scheduler, consumer | required |
 | `JWT_PUBLIC_KEY_PATH` (or `JWT_PUBLIC_KEY`) | API | required |
 | `SUPPLIER_SERVICE_URL` | API | `http://localhost:8001` |
 | `USER_SERVICE_URL`, `ORDER_CONTACT_SERVICE_KEY` | API (contact lookup) | `http://localhost:8000`; key required |
-| `CREDIT_SERVICE_URL`, `ORDER_SERVICE_KEY` | worker | `http://localhost:8002`; key required |
-| `AUTO_CONFIRM_RECEIPT_HOURS` | API, worker | `24` |
-| `CREDIT_JOB_MAX_ATTEMPTS` | worker | `10` |
+| `RABBITMQ_URL` | publisher, consumer | required |
+| `CREDIT_REPLY_TIMEOUT_SECONDS` | publisher | `30` |
+| `SAGA_PUBLISH_BATCH_SIZE` | publisher | `50` |
+| `SAGA_POLL_FALLBACK_SECONDS` | publisher | `5` |
+| `ORDER_API_WORKERS` | API (Compose) | `4` |
+| `AUTO_CONFIRM_RECEIPT_HOURS` | API, scheduler | `24` |
+| `CREDIT_JOB_MAX_ATTEMPTS` | publisher | `10` |
+| `ORDER_CONSUMER_MAX_DELIVERIES` | consumer | `5` |
 
 ## Upgrading an existing database
 

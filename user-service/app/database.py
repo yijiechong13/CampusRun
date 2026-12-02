@@ -12,7 +12,9 @@ from sqlalchemy import (
     Table,
     create_engine,
     func,
+    inspect,
     select,
+    text,
     update,
 )
 from sqlalchemy.engine import Connection, Engine, make_url
@@ -89,9 +91,10 @@ admin_bootstrap = Table(
     Column("timestamp", String, nullable=False),
 )
 
-# Durable registration messages are committed in the same transaction as users.
-credit_outbox = Table(
-    "credit_outbox", metadata,
+# Outbox: one user.registered event per user, committed in the same transaction
+# as the user and relayed to RabbitMQ by app.outbox_publisher.
+user_outbox = Table(
+    "user_outbox", metadata,
     Column("event_id", String, primary_key=True),
     Column("user_id", String, ForeignKey("users.id"), nullable=False, unique=True),
     Column("occurred_at", String, nullable=False),
@@ -126,6 +129,25 @@ profile_columns = (
 )
 
 
+def rename_legacy_table(connection, old: str, new: str) -> None:
+    """Rename a table from an earlier version, with its constraints and indexes."""
+    if connection.dialect.name != "postgresql":
+        return
+    inspector = inspect(connection)
+    if not inspector.has_table(old) or inspector.has_table(new):
+        return
+    connection.execute(text(f'ALTER TABLE "{old}" RENAME TO "{new}"'))
+    for (name,) in connection.execute(text(
+            "SELECT conname FROM pg_constraint WHERE conrelid = CAST(:t AS regclass) "
+            "AND conname LIKE :p"), {"t": new, "p": f"%{old}%"}).all():
+        connection.execute(text(f'ALTER TABLE "{new}" RENAME CONSTRAINT "{name}" '
+                                f'TO "{name.replace(old, new)}"'))
+    for (name,) in connection.execute(text(
+            "SELECT indexname FROM pg_indexes WHERE tablename = :t AND indexname LIKE :p"),
+            {"t": new, "p": f"%{old}%"}).all():
+        connection.execute(text(f'ALTER INDEX "{name}" RENAME TO "{name.replace(old, new)}"'))
+
+
 class Database:
     """Database access for the user service."""
 
@@ -137,6 +159,8 @@ class Database:
         self.engine: Engine = create_engine(database_url, **engine_options)
 
     def initialize(self) -> None:
+        with self.engine.begin() as connection:
+            rename_legacy_table(connection, "credit_outbox", "user_outbox")
         metadata.create_all(self.engine)
 
     def close(self) -> None:
@@ -146,7 +170,7 @@ class Database:
         try:
             with self.engine.begin() as connection:
                 connection.execute(users.insert().values(**user))
-                connection.execute(credit_outbox.insert().values(
+                connection.execute(user_outbox.insert().values(
                     event_id=str(uuid4()), user_id=user["id"], occurred_at=user["created_at"],
                 ))
                 row = connection.execute(

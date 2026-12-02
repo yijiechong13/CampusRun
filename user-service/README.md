@@ -65,14 +65,17 @@ errors use `{"detail": "..."}`.
 | `refresh_tokens` | `id`, `user_id`, `token_hash`, `created_at`, `expires_at`, `revoked_at` | Only the SHA-256 hash of each token is stored; `token_hash` is unique. |
 | `admin_audit_logs` | `id`, `acting_admin_user_id`, `target_user_id`, `action_type`, `previous_value`, `new_value`, `reason`, `timestamp` | Written in the same transaction as the admin change. Actions: `PROFILE_UPDATED`, `AUTH_ROLE_CHANGED`, `ACCOUNT_STATUS_CHANGED`. |
 | `admin_bootstrap` | `id`, `user_id`, `timestamp` | Records the single first-admin promotion. |
-| `credit_outbox` | `event_id`, `user_id`, `occurred_at`, `delivered_at`, `attempts`, `next_attempt_at` | One registration event per user (`user_id` is unique), written with the new user. |
+| `user_outbox` | `event_id`, `user_id`, `occurred_at`, `delivered_at`, `attempts`, `next_attempt_at` | One registration event per user (`user_id` is unique), written with the new user. |
 
-## Background worker
+## Event publisher
 
-`python -m app.credit_worker` (the `user-credit-worker` container) checks
-`credit_outbox` every second and sends undelivered events to Credit Service
-with `USER_SERVICE_KEY`. Failed sends are retried with exponential backoff
-(capped at 256 seconds) and no attempt limit.
+`python -m app.outbox_publisher` (the `user-outbox-publisher` container) checks
+`user_outbox` every second and publishes undelivered rows to the
+`campusrun.events` topic exchange with routing key `user.registered`. User
+Service does not know who consumes the event. A row is marked delivered only
+after RabbitMQ confirms it; if no queue is bound yet, or RabbitMQ is down, the
+row stays in the outbox and is retried, so registration never waits on the
+broker. Delivery is at-least-once: consumers deduplicate by `event_id`.
 
 ## Configuration
 
@@ -82,7 +85,7 @@ with `USER_SERVICE_KEY`. Failed sends are retried with exponential backoff
 | `JWT_PRIVATE_KEY_PATH`, `JWT_PUBLIC_KEY_PATH` | API | Signing key pair (or `JWT_PRIVATE_KEY` / `JWT_PUBLIC_KEY` as PEM text) |
 | `CORS_ORIGINS` | API | Allowed frontend origins, comma-separated |
 | `ORDER_CONTACT_SERVICE_KEY` | API | Key Order Service must send to the contact route |
-| `CREDIT_SERVICE_URL`, `USER_SERVICE_KEY` | worker | Where and how to deliver registration events |
+| `RABBITMQ_URL` | publisher | Broker that receives registration events |
 
 The first admin is created with `python -m app.bootstrap_admin <email>`; see the
 startup guide.

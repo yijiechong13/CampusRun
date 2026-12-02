@@ -116,10 +116,12 @@ order_log = Table(
     CheckConstraint(column("outcome").in_(LOG_OUTCOMES), name="ck_order_log_outcome"),
 )
 
-# Insert a job in the same transaction as its corresponding pending order state.
-# Mark it complete in the same transaction as the final order-state update.
-credit_jobs = Table(
-    "credit_jobs",
+# Order saga steps: one row per credit operation (RESERVE, RELEASE, TRANSFER).
+# Written in the same transaction as the order change that needs it, so it is
+# also the outbox; completed only when Credit Service replies, in the same
+# transaction as the final order-state update.
+order_saga_steps = Table(
+    "order_saga_steps",
     metadata,
     Column("id", String, primary_key=True, default=lambda: str(uuid4())),
     Column("order_id", String, ForeignKey("orders.id", ondelete="RESTRICT"), nullable=False),
@@ -130,13 +132,13 @@ credit_jobs = Table(
     Column("failed_at", DateTime(timezone=True), nullable=True),
     Column("last_error_code", String(100), nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
-    UniqueConstraint("order_id", "operation", name="uq_credit_jobs_order_operation"),
-    CheckConstraint("attempts >= 0", name="ck_credit_jobs_attempts_non_negative"),
+    UniqueConstraint("order_id", "operation", name="uq_order_saga_steps_order_operation"),
+    CheckConstraint("attempts >= 0", name="ck_order_saga_steps_attempts_non_negative"),
     CheckConstraint(
         "completed_at IS NULL OR completed_at >= created_at",
-        name="ck_credit_jobs_completed_after_creation",
+        name="ck_order_saga_steps_completed_after_creation",
     ),
-    CheckConstraint(column("operation").in_(CREDIT_OPERATIONS), name="ck_credit_jobs_operation"),
+    CheckConstraint(column("operation").in_(CREDIT_OPERATIONS), name="ck_order_saga_steps_operation"),
 )
 
 # List one requester's orders, newest first.
@@ -147,10 +149,10 @@ Index("ix_orders_courier_created", orders.c.courier_user_id, orders.c.created_at
 Index("ix_orders_status_expiry", orders.c.status, orders.c.expires_at)
 # Read one order's history chronologically
 Index("ix_order_log_order_created", order_log.c.order_id, order_log.c.created_at, order_log.c.id)
-# Find due credit jobs by next retry time, then creation time. 
+# Find due saga steps by next retry time, then creation time.
 Index(
-    "ix_credit_jobs_pending", credit_jobs.c.next_attempt_at, credit_jobs.c.created_at,
-    postgresql_where=credit_jobs.c.completed_at.is_(None),
+    "ix_order_saga_steps_pending", order_saga_steps.c.next_attempt_at, order_saga_steps.c.created_at,
+    postgresql_where=order_saga_steps.c.completed_at.is_(None),
 )
 
 # Database enforcement also covers simultaneous accepts on different orders.

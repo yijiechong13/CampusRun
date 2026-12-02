@@ -22,7 +22,7 @@ from .api_schemas import (
     OrderStatus,
     RequiredText,
 )
-from .database import create_database_engine
+from .database import create_database_engine, install_saga_step_notify, rename_legacy_table
 from .schema import metadata, orders
 from .service_clients import SupplierSnapshot, supplier_snapshot, user_contact
 
@@ -36,7 +36,14 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         try:
-            metadata.create_all(engine)
+            with engine.begin() as connection:
+                # Several API worker processes start at once; one sets up the schema at a time.
+                if connection.dialect.name == "postgresql":
+                    connection.execute(text(
+                        "SELECT pg_advisory_xact_lock(hashtext('campusrun-order-schema'))"))
+                rename_legacy_table(connection, "credit_jobs", "order_saga_steps")
+                metadata.create_all(connection)
+                install_saga_step_notify(connection)
             with engine.connect() as connection:
                 connection.execute(text("SELECT 1"))
             app.state.database = engine

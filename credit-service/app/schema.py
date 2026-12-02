@@ -110,3 +110,13 @@ processed_events = Table(
     Column("user_id", String, nullable=False),
     Column("processed_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
+
+
+# Remembers definitive reservation refusals so a redelivered order.created
+# event gets the same answer even if the requester's balance changed since.
+reservation_rejections = Table(
+    "reservation_rejections", metadata,
+    Column("order_id", String, primary_key=True),
+    Column("error_code", String(100), nullable=False),
+    Column("rejected_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)

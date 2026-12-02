@@ -84,6 +84,28 @@ services:
     volumes:
       - faq-db-data:/var/lib/postgresql/data
 
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    # A fixed hostname keeps the node name, and so its stored data, stable.
+    hostname: rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: campusrun
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+    networks:
+      - edge
+      - broker
+    ports:
+      # Management UI: http://localhost:15672 (user campusrun).
+      - "127.0.0.1:15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+
   user-service:
     build: ./user-service
     image: campusrun/user-service
@@ -159,8 +181,6 @@ services:
       DATABASE_URL: postgresql+psycopg://credit:${CREDIT_DB_PASSWORD:?Set CREDIT_DB_PASSWORD in .env}@credit-db:5432/credit_db
       JWT_PUBLIC_KEY_PATH: /run/keys/jwt-public.pem
       INITIAL_CREDITS: 20
-      USER_SERVICE_KEY: ${USER_SERVICE_KEY:?Set USER_SERVICE_KEY in .env}
-      ORDER_SERVICE_KEY: ${ORDER_SERVICE_KEY:?Set ORDER_SERVICE_KEY in .env}
     volumes:
       - type: bind
         source: ./user-service/keys/jwt-public.pem
@@ -178,6 +198,9 @@ services:
   order-service:
     build: ./order-service
     image: campusrun/order-service
+    # Several worker processes: one Python process saturates a CPU under load.
+    command: ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0",
+              "--port", "8003", "--workers", "${ORDER_API_WORKERS:-4}"]
     networks:
       - edge
       - services
@@ -191,7 +214,6 @@ services:
       USER_SERVICE_URL: http://user-service:8000
       AUTO_CONFIRM_RECEIPT_HOURS: ${AUTO_CONFIRM_RECEIPT_HOURS:-24}
       ORDER_CONTACT_SERVICE_KEY: ${ORDER_CONTACT_SERVICE_KEY:?Set ORDER_CONTACT_SERVICE_KEY in .env}
-    # Credit calls and ORDER_SERVICE_KEY belong to order-worker only.
     volumes:
       - type: bind
         source: ./user-service/keys/jwt-public.pem
@@ -208,51 +230,120 @@ services:
         condition: service_healthy
     # The image probes OpenAPI and PostgreSQL directly.
 
-  order-worker:
-    # Runs the image built by order-service with a different command.
+  order-saga-publisher:
+    # Publishes due order saga steps (order_saga_steps) to RabbitMQ and republishes
+    # those with no reply. Runs the order-service image.
     image: campusrun/order-service
     pull_policy: never
     networks:
-      - services
+      - broker
       - order-data
-    command: ["python", "-m", "app.worker"]
+    command: ["python", "-m", "app.saga_publisher"]
+    # Two replicas so one crash or redeploy does not stall every order;
+    # SKIP LOCKED gives each replica its own steps.
+    deploy:
+      replicas: 2
     restart: unless-stopped
     init: true
     stop_grace_period: 20s
     environment:
       DATABASE_URL: postgresql+psycopg://order_service:${ORDER_DB_PASSWORD:?Set ORDER_DB_PASSWORD in .env}@order-db:5432/order_db
-      CREDIT_SERVICE_URL: http://credit-service:8002
-      AUTO_CONFIRM_RECEIPT_HOURS: ${AUTO_CONFIRM_RECEIPT_HOURS:-24}
+      RABBITMQ_URL: amqp://campusrun:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}@rabbitmq:5672/%2F
       CREDIT_JOB_MAX_ATTEMPTS: ${CREDIT_JOB_MAX_ATTEMPTS:-10}
-      ORDER_SERVICE_KEY: ${ORDER_SERVICE_KEY:?Set ORDER_SERVICE_KEY in .env}
+      CREDIT_REPLY_TIMEOUT_SECONDS: ${CREDIT_REPLY_TIMEOUT_SECONDS:-30}
+      SAGA_PUBLISH_BATCH_SIZE: ${SAGA_PUBLISH_BATCH_SIZE:-50}
+      SAGA_POLL_FALLBACK_SECONDS: ${SAGA_POLL_FALLBACK_SECONDS:-5}
     depends_on:
       order-service:
         condition: service_healthy
-      credit-service:
+      rabbitmq:
         condition: service_healthy
     # The API image's HTTP health probe does not apply to this worker process.
     healthcheck:
       disable: true
 
-  user-credit-worker:
-    # Runs the image built by user-service with a different command.
+  order-scheduler:
+    # Expires unaccepted orders and auto-confirms delivered ones; the saga steps
+    # it creates are published by order-saga-publisher. Runs the order-service image.
+    image: campusrun/order-service
+    pull_policy: never
+    networks:
+      - order-data
+    command: ["python", "-m", "app.scheduler"]
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 20s
+    environment:
+      DATABASE_URL: postgresql+psycopg://order_service:${ORDER_DB_PASSWORD:?Set ORDER_DB_PASSWORD in .env}@order-db:5432/order_db
+      AUTO_CONFIRM_RECEIPT_HOURS: ${AUTO_CONFIRM_RECEIPT_HOURS:-24}
+    depends_on:
+      order-service:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+
+  order-consumer:
+    # Applies Credit Service replies (credit.*) to orders. Runs the order-service image.
+    image: campusrun/order-service
+    pull_policy: never
+    networks:
+      - broker
+      - order-data
+    command: ["python", "-m", "app.consumer"]
+    restart: unless-stopped
+    init: true
+    environment:
+      DATABASE_URL: postgresql+psycopg://order_service:${ORDER_DB_PASSWORD:?Set ORDER_DB_PASSWORD in .env}@order-db:5432/order_db
+      RABBITMQ_URL: amqp://campusrun:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}@rabbitmq:5672/%2F
+    depends_on:
+      order-service:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+
+  user-outbox-publisher:
+    # Relays the registration outbox to RabbitMQ; runs the user-service image.
     image: campusrun/user-service
     pull_policy: never
     networks:
-      - services
+      - broker
       - user-data
-    command: ["python", "-m", "app.credit_worker"]
+    command: ["python", "-m", "app.outbox_publisher"]
     environment:
       DATABASE_URL: postgresql+psycopg://user_service:${USER_DB_PASSWORD:?Set USER_DB_PASSWORD in .env}@user-db:5432/user_db
-      CREDIT_SERVICE_URL: http://credit-service:8002
-      USER_SERVICE_KEY: ${USER_SERVICE_KEY:?Set USER_SERVICE_KEY in .env}
+      RABBITMQ_URL: amqp://campusrun:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}@rabbitmq:5672/%2F
     restart: unless-stopped
     depends_on:
       user-service:
         condition: service_healthy
-      credit-service:
+      rabbitmq:
         condition: service_healthy
     # The API image's HTTP health probe does not apply to this worker process.
+    healthcheck:
+      disable: true
+
+  credit-consumer:
+    # Consumes credit-relevant events from RabbitMQ; runs the credit-service image.
+    image: campusrun/credit-service
+    pull_policy: never
+    networks:
+      - broker
+      - credit-data
+    command: ["python", "-m", "app.consumer"]
+    init: true
+    environment:
+      DATABASE_URL: postgresql+psycopg://credit:${CREDIT_DB_PASSWORD:?Set CREDIT_DB_PASSWORD in .env}@credit-db:5432/credit_db
+      RABBITMQ_URL: amqp://campusrun:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}@rabbitmq:5672/%2F
+      INITIAL_CREDITS: 20
+    restart: unless-stopped
+    depends_on:
+      # credit-service creates the tables on startup.
+      credit-service:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
     healthcheck:
       disable: true
 
@@ -330,6 +421,9 @@ networks:
   faq-data:
     driver: bridge
     internal: true
+  broker:
+    driver: bridge
+    internal: true
 
 volumes:
   user-db-data:
@@ -338,3 +432,4 @@ volumes:
   credit-db-data:
   order-db-data:
   faq-db-data:
+  rabbitmq-data:
