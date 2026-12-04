@@ -1,0 +1,5 @@
+# Lint rules for all Python services: `ruff check .` from the repository root.
+# "F" is the Pyflakes rule set: unused imports and variables, undefined names
+# and similar mistakes that would otherwise only show up at runtime.
+[lint]
+select = ["F"]

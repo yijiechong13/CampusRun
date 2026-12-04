@@ -1,0 +1,60 @@
+# k6 load test, started by hand from the Actions tab ("Run workflow").
+# Kept out of CI: it takes minutes, and shared CI machines give noisy numbers.
+name: Load test (k6)
+
+on:
+  workflow_dispatch:
+    inputs:
+      users:
+        description: Concurrent virtual users
+        default: "50"
+      hold:
+        description: How long to hold peak load (e.g. 2m)
+        default: "2m"
+
+permissions:
+  contents: read
+
+jobs:
+  k6:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate throwaway secrets and JWT keys
+        run: |
+          for k in ORDER_CONTACT_SERVICE_KEY USER_DB_PASSWORD SUPPLIER_DB_PASSWORD CREDIT_DB_PASSWORD ORDER_DB_PASSWORD FAQ_DB_PASSWORD RABBITMQ_PASSWORD; do
+            echo "$k=$(openssl rand -hex 32)"
+          done > .env
+          mkdir -p user-service/keys
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out user-service/keys/jwt-private.pem
+          openssl pkey -in user-service/keys/jwt-private.pem -pubout -out user-service/keys/jwt-public.pem
+
+      - name: Build and start the stack
+        run: |
+          docker compose build user-service supplier-service credit-service order-service
+          docker compose up -d --wait user-service supplier-service credit-service order-service rabbitmq
+          docker compose up -d user-outbox-publisher credit-consumer order-saga-publisher order-scheduler order-consumer
+          docker compose exec -T supplier-service python -m app.seed
+
+      - uses: grafana/setup-k6-action@v1
+
+      - name: Run the lunch-rush test
+        env:
+          USERS: ${{ inputs.users }}
+          PEAK_VUS: ${{ inputs.users }}
+          RAMP: 30s
+          HOLD: ${{ inputs.hold }}
+        run: k6 run --summary-export k6-summary.json load-tests/lunch-rush.js
+
+      - name: Save the k6 summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-summary
+          path: k6-summary.json
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v

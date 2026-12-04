@@ -2,7 +2,7 @@
 
 from sqlalchemy import (
     Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Index, MetaData,
-    String, Table, Text, Time, UniqueConstraint, Uuid, func, text, true,
+    String, Table, Text, Time, Uuid, func, text, true,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from uuid import uuid4
