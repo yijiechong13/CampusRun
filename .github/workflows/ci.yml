@@ -1,0 +1,159 @@
+# Continuous integration: runs on every push to main and every pull request.
+#
+#   lint ─┐
+#   unit tests (5 services, Postgres where needed) ─┼─► build images (cached) ─► end-to-end saga test
+#   frontend tests + build ─┘
+#
+# Load testing (k6) is a separate, manually started workflow: load-test.yml.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Least privilege: the workflow only needs to read the code.
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the run that is now out of date.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (Ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff==0.14.0
+      - run: ruff check .
+
+  unit-tests:
+    name: Unit tests (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # report every failing service, not just the first
+      matrix:
+        service: [user-service, supplier-service, credit-service, order-service, faq-service]
+    # A disposable PostgreSQL with pgvector for the tests that need a real database.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: campusrun_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      ORDER_TEST_DATABASE_URL: postgresql+psycopg://postgres:test@localhost:5432/campusrun_test
+      FAQ_TEST_DATABASE_URL: postgresql+psycopg://postgres:test@localhost:5432/campusrun_test
+      RUN_POSTGRES_TESTS: "1"
+    defaults:
+      run:
+        working-directory: ${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip # reuse downloaded packages between runs
+          cache-dependency-path: ${{ matrix.service }}/requirements*.txt
+      - run: pip install -r requirements-dev.txt pytest
+      - name: Run tests
+        run: |
+          # Supplier Service's PostgreSQL tests read DATABASE_URL; set it only for that service.
+          if [ "${{ matrix.service }}" = "supplier-service" ]; then
+            export DATABASE_URL=postgresql+psycopg://postgres:test@localhost:5432/campusrun_test
+          fi
+          python -m pytest tests -q
+
+  frontend:
+    name: Frontend tests and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  build-images:
+    name: Build image (${{ matrix.service }})
+    needs: [lint, unit-tests, frontend] # fail fast: only build once the cheap checks pass
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [user-service, supplier-service, credit-service, order-service, faq-service, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      # Layers are cached in GitHub Actions between runs, so unchanged
+      # dependencies (e.g. the pip install layer) are not rebuilt.
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.service }}
+          push: false
+          tags: campusrun/${{ matrix.service }}:ci
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  end-to-end:
+    name: End-to-end saga test
+    needs: build-images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      # Each job runs on a fresh machine, so load the images the saga needs into
+      # Docker; the layers come from the cache build-images just filled.
+      - uses: docker/build-push-action@v6
+        with: {context: user-service, load: true, tags: campusrun/user-service, cache-from: "type=gha,scope=user-service"}
+      - uses: docker/build-push-action@v6
+        with: {context: supplier-service, load: true, tags: campusrun/supplier-service, cache-from: "type=gha,scope=supplier-service"}
+      - uses: docker/build-push-action@v6
+        with: {context: credit-service, load: true, tags: campusrun/credit-service, cache-from: "type=gha,scope=credit-service"}
+      - uses: docker/build-push-action@v6
+        with: {context: order-service, load: true, tags: campusrun/order-service, cache-from: "type=gha,scope=order-service"}
+
+      - name: Generate throwaway secrets and JWT keys
+        run: |
+          for k in ORDER_CONTACT_SERVICE_KEY USER_DB_PASSWORD SUPPLIER_DB_PASSWORD CREDIT_DB_PASSWORD ORDER_DB_PASSWORD FAQ_DB_PASSWORD RABBITMQ_PASSWORD; do
+            echo "$k=$(openssl rand -hex 32)"
+          done > .env
+          mkdir -p user-service/keys
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out user-service/keys/jwt-private.pem
+          openssl pkey -in user-service/keys/jwt-private.pem -pubout -out user-service/keys/jwt-public.pem
+
+      - name: Start the stack (everything the saga needs; FAQ and frontend are not required)
+        run: |
+          docker compose up -d --no-build --wait \
+            user-service supplier-service credit-service order-service rabbitmq
+          docker compose up -d --no-build \
+            user-outbox-publisher credit-consumer order-saga-publisher order-scheduler order-consumer
+          docker compose exec -T supplier-service python -m app.seed
+
+      - name: Run the end-to-end saga checks
+        run: python3 tests/e2e/saga_e2e.py
+
+      - name: Show service logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 200
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
